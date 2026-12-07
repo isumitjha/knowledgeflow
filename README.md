@@ -19,7 +19,7 @@ uv tool install git+https://github.com/isumitjha/knowledgeflow
 $ cd ~/notes
 $ kflow index .
 kflow: skipped scans/receipt.txt: binary
-Indexed 214 files (1,873 passages) into .kflow.db
+Indexed 214 files (1,873 passages) into .kflow.db: 214 new or changed, 0 removed
 $ export KFLOW_MODEL=llama3.2
 $ kflow ask "How do I rotate the staging certificates?"
 Run `make certs ENV=staging`, then restart the proxy [ops/certificates.md:41-58].
@@ -54,7 +54,7 @@ $ echo $?
 
 ### Indexing
 
-`kflow index DIR` reads every `.md`, `.markdown` and `.txt` file under `DIR` and replaces what the index held. Run it again after your files change.
+`kflow index DIR` indexes every `.md`, `.markdown` and `.txt` file under `DIR`. Run it again after your files change: it reads only the files that are new or whose size or modification time changed, and removes the ones that are gone or are now skipped. An index built from another directory, or by an older version of kflow, is rebuilt from scratch; to rebuild one yourself, delete the index file.
 
 - Hidden files and directories (names that start with `.`, such as `.git`) and files with other extensions are left out.
 - Symbolic links are never followed, so the index only holds files that are inside `DIR`. They are skipped and listed on stderr, as are files larger than `--max-size` (1 MiB by default, at most 100 MiB), files with a NUL byte (taken as binary), files that are not UTF-8, files whose names have control or format characters (such as bidirectional overrides), and files and directories that cannot be read.
@@ -133,7 +133,6 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
 
 ## Roadmap
 
-- Re-index only the files that changed since the last run
 - JSON output with the answer and its sources, for scripts
 - Print the answer while it is being generated
 

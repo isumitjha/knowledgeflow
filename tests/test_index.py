@@ -8,6 +8,7 @@ import pytest
 
 from knowledgeflow import index
 from knowledgeflow.index import (
+    APPLICATION_ID,
     LIMIT,
     MAX_SIZE,
     MAX_TERMS,
@@ -41,7 +42,7 @@ def rows(path):
 
 def walk(root, max_size=MAX_SIZE):
     skipped = []
-    found = list(documents(root, max_size, skipped))
+    found = [(path, text) for path, _, text in documents(root, max_size, skipped, {})]
     return found, skipped
 
 
@@ -324,14 +325,18 @@ def test_indexing_again_replaces_everything(docs, tmp_path):
     assert [path for path, *_ in rows(target)] == ["a/y.MARKDOWN", "a/z.txt", "new.md"]
 
 
-def test_text_removed_from_the_folder_leaves_no_trace_in_the_index_file(docs, tmp_path):
-    write(docs, "secret.md", "Rotate with hunter2rotation.\n")
+@pytest.mark.parametrize("change", ["removed", "edited"])
+def test_text_removed_from_the_folder_leaves_no_trace_in_the_index_file(docs, tmp_path, change):
+    write(docs, "secret.md", "Rotate with zebracrossingword.\n")
     target = tmp_path / "index.db"
     build(docs, target, MAX_SIZE)
-    assert b"hunter2rotation" in target.read_bytes()
-    (docs / "secret.md").unlink()
+    assert b"zebracrossingword" in target.read_bytes()
+    if change == "removed":
+        (docs / "secret.md").unlink()
+    else:
+        write(docs, "secret.md", "Rotate with the new code.\n")
     build(docs, target, MAX_SIZE)
-    assert b"hunter2rotation" not in target.read_bytes().lower()
+    assert b"zebracrossingword" not in target.read_bytes().lower()
 
 
 @pytest.mark.parametrize("kind", ["empty", "text", "other database"])
@@ -367,6 +372,8 @@ def test_a_failed_run_leaves_the_index_as_it_was(docs, tmp_path, monkeypatch, ex
     if existing:
         build(docs, target, MAX_SIZE)
         before = rows(target)
+        for name in ("a/y.MARKDOWN", "a/z.txt", "b.md"):
+            write(docs, name, "changed\n")
     real_split, calls = index.split, []
 
     def failing_split(text):
@@ -394,8 +401,73 @@ def test_opening_explains_a_missing_foreign_or_newer_index(docs, tmp_path):
     db = sqlite3.connect(target)
     db.execute("PRAGMA user_version = 99")
     db.close()
-    with pytest.raises(InvalidIndex, match="made by another version of kflow"):
-        connect(target)
+    before = target.read_bytes()
+    for open_it in (connect, lambda path: build(docs, path, MAX_SIZE)):
+        with pytest.raises(InvalidIndex, match="made by a newer version of kflow"):
+            open_it(target)
+    assert target.read_bytes() == before
+
+
+def test_indexing_again_reads_only_new_and_changed_files(docs, tmp_path, monkeypatch):
+    target, fresh = tmp_path / "index.db", tmp_path / "fresh.db"
+    first = build(docs, target, MAX_SIZE)
+    assert (first.files, first.read, first.removed) == (3, 3, 0)
+    write(docs, "a/z.txt", "z, now longer\n")
+    os.utime(docs / "b.md", ns=(10**18, 10**18))
+    (docs / "a" / "y.MARKDOWN").unlink()
+    write(docs, "new.md", "new\n")
+    opened, real_open = [], os.open
+
+    def recording_open(path, flags, *args, **kwargs):
+        opened.append(str(path))
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", recording_open)
+    second = build(docs, target, MAX_SIZE)
+    assert (second.files, second.passages, second.read, second.removed) == (3, 3, 3, 1)
+    assert [name for name in opened if "." in name] == [str(target), "b.md", "new.md", "z.txt"]
+    opened.clear()
+    third = build(docs, target, MAX_SIZE)
+    assert (third.files, third.passages, third.read, third.removed) == (3, 3, 0, 0)
+    assert [name for name in opened if "." in name] == [str(target)]
+    build(docs, fresh, MAX_SIZE)
+    assert rows(target) == rows(fresh)
+
+
+def test_a_file_that_is_now_skipped_is_removed(docs, tmp_path):
+    target = tmp_path / "index.db"
+    write(docs, "big.md", "x" * 200)
+    assert build(docs, target, MAX_SIZE).files == 4
+    summary = build(docs, target, 100)
+    assert (summary.files, summary.read, summary.removed) == (3, 0, 1)
+    assert summary.skipped == [Skipped("big.md", "larger than 100 bytes")]
+    assert "big.md" not in [path for path, *_ in rows(target)]
+
+
+def test_an_index_of_another_directory_or_an_older_version_is_rebuilt(docs, tmp_path):
+    target, other = tmp_path / "index.db", tmp_path / "other"
+    write(other, "other.md", "other\n")
+    build(other.resolve(), target, MAX_SIZE)
+    assert build(docs, target, MAX_SIZE).removed == 0
+    assert [path for path, *_ in rows(target)] == ["a/y.MARKDOWN", "a/z.txt", "b.md"]
+    # The layout of version 1, which had no files table.
+    old = tmp_path / "old.db"
+    db = sqlite3.connect(old)
+    db.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    db.execute(
+        "CREATE VIRTUAL TABLE passages USING fts5(path UNINDEXED, first_line UNINDEXED, "
+        "last_line UNINDEXED, text)"
+    )
+    db.execute("INSERT INTO passages VALUES ('gone.md', 1, 1, 'stale')")
+    db.execute("INSERT INTO meta VALUES ('root', ?)", (str(docs),))
+    db.execute(f"PRAGMA application_id = {APPLICATION_ID}")
+    db.execute("PRAGMA user_version = 1")
+    db.commit()
+    db.close()
+    with pytest.raises(InvalidIndex, match="older version of kflow; run `kflow index DIR` again"):
+        connect(old)
+    assert build(docs, old, MAX_SIZE).read == 3
+    assert rows(old) == rows(target)
 
 
 @pytest.fixture

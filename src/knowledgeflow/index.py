@@ -19,9 +19,13 @@ HEADING = re.compile(r"#{1,6}(?:\s|$)")
 FENCE = re.compile(r" {0,3}(?:```|~~~)")
 # Stored in the SQLite header, so kflow can tell its own index from any other file.
 APPLICATION_ID = 0x6B666C77  # "kflw"
-VERSION = 1
+VERSION = 2
 SCHEMA = {
     "meta": "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    "files": (
+        "CREATE TABLE files (path TEXT PRIMARY KEY, size INTEGER NOT NULL, "
+        "mtime_ns INTEGER NOT NULL, first_rowid INTEGER NOT NULL, last_rowid INTEGER NOT NULL)"
+    ),
     "passages": (
         "CREATE VIRTUAL TABLE passages USING fts5(path UNINDEXED, first_line UNINDEXED, "
         "last_line UNINDEXED, text, tokenize = 'porter unicode61 remove_diacritics 2')"
@@ -44,6 +48,10 @@ STOPWORDS = frozenset(
     your yours
     """.split()  # noqa: SIM905 - easier to read and extend than a list of 130 strings
 )
+
+
+# A file's size and modification time in nanoseconds: while both stay the same, so does the file.
+Stamp = tuple[int, int]
 
 
 class InvalidIndex(Exception):
@@ -77,6 +85,8 @@ class Skipped:
 class Summary:
     files: int
     passages: int
+    read: int
+    removed: int
     skipped: list[Skipped]
 
 
@@ -126,8 +136,12 @@ def plain(name: str) -> bool:
     return not any(unicodedata.category(char) in ("Cc", "Cf", "Cs") for char in name)
 
 
-def load(name: str, directory: int, max_size: int) -> str:
-    """The text of the file `name` in the open `directory`, never following a symlink."""
+def load(name: str, directory: int, max_size: int, known: Stamp | None) -> tuple[Stamp, str | None]:
+    """The stamp and the text of the file `name` in the open `directory`.
+
+    The text is None when the stamp is `known`: the file has not changed, so it is not read.
+    A symlink is never followed.
+    """
     try:
         # Checked before opening, because opening a FIFO or a device can have side effects.
         info = os.stat(name, dir_fd=directory, follow_symlinks=False)
@@ -137,10 +151,14 @@ def load(name: str, directory: int, max_size: int) -> str:
             raise Unreadable("not a regular file")
         if info.st_size > max_size:
             raise Unreadable(f"larger than {max_size:,} bytes")
+        if (info.st_size, info.st_mtime_ns) == known:
+            return known, None
         # A symlink or FIFO put in its place after the check is neither followed nor waited on.
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
         with open(fd, "rb") as file:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
+            # The stamp of what is read: a change made after this gives the file a new one.
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
                 raise Unreadable("not a regular file")
             data = file.read(max_size + 1)
     except OSError as exc:
@@ -150,16 +168,19 @@ def load(name: str, directory: int, max_size: int) -> str:
     if b"\0" in data:
         raise Unreadable("binary")
     try:
-        return data.decode("utf-8-sig")
+        return (info.st_size, info.st_mtime_ns), data.decode("utf-8-sig")
     except UnicodeDecodeError:
         raise Unreadable("not UTF-8 text") from None
 
 
-def documents(root: Path, max_size: int, skipped: list[Skipped]) -> Iterator[tuple[str, str]]:
-    """(path relative to root, text) of each Markdown and text file under root.
+def documents(
+    root: Path, max_size: int, skipped: list[Skipped], known: dict[str, Stamp]
+) -> Iterator[tuple[str, Stamp, str | None]]:
+    """(path relative to root, stamp, text) of each Markdown and text file under root.
 
-    A directory's files come in name order, before those of its subdirectories. Hidden files
-    and directories are left out, and symlinks are never followed. Files and directories that
+    The text is None for a file whose stamp is the one in `known`: it is not read. A
+    directory's files come in name order, before those of its subdirectories. Hidden files and
+    directories are left out, and symlinks are never followed. Files and directories that
     cannot be indexed are added to `skipped`.
     """
     for top, directories, names, directory in os.fwalk(root, follow_symlinks=False):
@@ -187,7 +208,7 @@ def documents(root: Path, max_size: int, skipped: list[Skipped]) -> Iterator[tup
             try:
                 if not plain(path):
                     raise Unreadable("the name has control or format characters, or is not UTF-8")
-                yield path, load(name, directory, max_size)
+                yield path, *load(name, directory, max_size, known.get(path))
             except Unreadable as exc:
                 skipped.append(Skipped(path, str(exc)))
 
@@ -206,14 +227,20 @@ def connect(path: Path, mode: str = "ro") -> sqlite3.Connection:
         (application,) = db.execute("PRAGMA application_id").fetchone()
         (version,) = db.execute("PRAGMA user_version").fetchone()
     except sqlite3.Error:  # not a database at all
-        application = version = None
+        application, version = None, 0
     if application != APPLICATION_ID:
         db.close()
         raise InvalidIndex(f"{path} is not a knowledgeflow index")
-    if version != VERSION:
+    if version > VERSION:
         db.close()
-        raise InvalidIndex(f"{path} was made by another version of kflow; index again")
-    if not valid(db):
+        raise InvalidIndex(f"{path} was made by a newer version of kflow")
+    if version < VERSION and mode == "ro":
+        db.close()
+        raise InvalidIndex(
+            f"{path} was made by an older version of kflow; run `kflow index DIR` again"
+        )
+    # An older index is only ever opened to be rebuilt.
+    if version == VERSION and not valid(db):
         db.close()
         raise InvalidIndex(f"{path} is not a knowledgeflow index")
     return db
@@ -253,28 +280,76 @@ def writable(path: Path) -> tuple[sqlite3.Connection, bool]:
     return db, created
 
 
-def build(root: Path, index: Path, max_size: int) -> Summary:
-    """Replace the contents of `index` with the documents under `root`, in one transaction.
+def stamps(db: sqlite3.Connection, root: Path) -> dict[str, Stamp]:
+    """The stamp of each file in the index, as of the last run.
 
-    When nothing is indexed or the run fails, an existing index keeps its contents and a new
-    index file is removed again.
+    A new index, one made by an older version and one built from another directory are
+    emptied and get the current tables first, so that every file is read.
+    """
+    (version,) = db.execute("PRAGMA user_version").fetchone()
+    if version == VERSION and root_of(db) == str(root):
+        rows = db.execute("SELECT path, size, mtime_ns FROM files")
+        return {path: (size, mtime_ns) for path, size, mtime_ns in rows}
+    for table in ("meta", "files", "passages"):
+        db.execute(f"DROP TABLE IF EXISTS {table}")
+    for statement in SCHEMA.values():
+        db.execute(statement)
+    return {}
+
+
+def forget(db: sqlite3.Connection, path: str) -> bool:
+    """Remove a file and its passages from the index; whether it was in it."""
+    row = db.execute("SELECT first_rowid, last_rowid FROM files WHERE path = ?", (path,))
+    if rowids := row.fetchone():
+        db.execute("DELETE FROM passages WHERE rowid BETWEEN ? AND ?", rowids)
+        db.execute("DELETE FROM files WHERE path = ?", (path,))
+    return rowids is not None
+
+
+def build(root: Path, index: Path, max_size: int) -> Summary:
+    """Bring `index` up to date with the documents under `root`, in one transaction.
+
+    Only new files and files whose stamp changed are read; files that are gone, or are now
+    skipped, are removed. When nothing is indexed or the run fails, an existing index keeps
+    its contents and a new index file is removed again.
     """
     skipped: list[Skipped] = []
-    files = passages = 0
     db, created = writable(index)
     committed = False
     try:
-        db.execute("DROP TABLE IF EXISTS meta")
-        db.execute("DROP TABLE IF EXISTS passages")
-        for statement in SCHEMA.values():
-            db.execute(statement)
-        for path, text in documents(root, max_size, skipped):
-            rows = [(path, first, last, part) for first, last, part in split(text)]
-            db.executemany("INSERT INTO passages VALUES (?, ?, ?, ?)", rows)
-            files += 1
-            passages += len(rows)
+        known = stamps(db, root)
+        # A file's passages get consecutive rowids, so that they can be deleted as one range.
+        (rowid,) = db.execute("SELECT coalesce(max(last_rowid), 0) + 1 FROM files").fetchone()
+        seen, read, deleted = set(), 0, False
+        for path, (size, mtime_ns), text in documents(root, max_size, skipped, known):
+            seen.add(path)
+            if text is None:
+                continue
+            read += 1
+            deleted |= forget(db, path)
+            rows = [(rowid + i, path, *passage) for i, passage in enumerate(split(text))]
+            db.executemany(
+                "INSERT INTO passages (rowid, path, first_line, last_line, text) "
+                "VALUES (?, ?, ?, ?, ?)",
+                rows,
+            )
+            db.execute(
+                "INSERT INTO files VALUES (?, ?, ?, ?, ?)",
+                (path, size, mtime_ns, rowid, rowid + len(rows) - 1),
+            )
+            rowid += len(rows)
+        removed = known.keys() - seen
+        for path in removed:
+            deleted |= forget(db, path)
+        if deleted:
+            # FTS5 records a deletion as a new entry and keeps the old one until its segments
+            # are merged. Merging them now leaves no trace of the removed text in the file.
+            db.execute("INSERT INTO passages (passages) VALUES ('optimize')")
+        files, passages = db.execute(
+            "SELECT count(*), coalesce(sum(last_rowid - first_rowid + 1), 0) FROM files"
+        ).fetchone()
         if passages:
-            db.execute("INSERT INTO meta VALUES ('root', ?)", (str(root),))
+            db.execute("INSERT OR REPLACE INTO meta VALUES ('root', ?)", (str(root),))
             db.execute(f"PRAGMA application_id = {APPLICATION_ID}")
             db.execute(f"PRAGMA user_version = {VERSION}")
             db.commit()
@@ -283,7 +358,7 @@ def build(root: Path, index: Path, max_size: int) -> Summary:
         db.close()
         if created and not committed:
             index.unlink(missing_ok=True)
-    return Summary(files, passages, skipped)
+    return Summary(files, passages, read, len(removed), skipped)
 
 
 def words(question: str) -> list[str]:
