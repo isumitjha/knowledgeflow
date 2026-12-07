@@ -2,6 +2,7 @@
 
 import argparse
 import io
+import json
 import os
 import sqlite3
 import sys
@@ -9,10 +10,11 @@ import unicodedata
 from importlib.metadata import version
 from pathlib import Path
 
-from knowledgeflow.chat import ChatError, Transport, ask, citations, http_post, redact
+from knowledgeflow.chat import Answer, ChatError, Transport, ask, citations, http_post, redact
 from knowledgeflow.index import (
     MAX_SIZE,
     InvalidIndex,
+    Passage,
     build,
     connect,
     required,
@@ -102,13 +104,49 @@ def index_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> 
     )
 
 
+def report(
+    question: str,
+    root: str,
+    passages: list[Passage],
+    key: str | None,
+    answer: Answer | None = None,
+    cited: set[str] | None = None,
+    unknown: list[str] | None = None,
+) -> str:
+    """The question, the answer and the passages sent as JSON, with the text the terminal shows."""
+
+    def clean(text: str) -> str:
+        return redact(printable(text), key)
+
+    return json.dumps(
+        {
+            "question": clean(question),
+            "answer": clean(answer.text.strip()) if answer else None,
+            "truncated": bool(answer and answer.truncated),
+            "root": clean(root),
+            "sources": [
+                {
+                    "path": clean(p.path),
+                    "first_line": p.first_line,
+                    "last_line": p.last_line,
+                    "cited": p.source in (cited or set()),
+                    "text": clean(p.text),
+                }
+                for p in passages
+            ],
+            "unknown_citations": [clean(citation) for citation in unknown or []],
+        },
+        indent=2,
+    )
+
+
 def ask_command(
     parser: argparse.ArgumentParser, args: argparse.Namespace, transport: Transport
 ) -> int:
     try:
         db = connect(args.index)
         try:
-            root = root_of(db)
+            root = root_of(db) or ""  # connect checked that there is one
             terms = words(args.question)
             passages = search(db, terms, args.top)
         finally:
@@ -125,6 +163,8 @@ def ask_command(
         warn(f"no passage in the index has {share} of {', '.join(terms)}; no model was asked")
         return 1
     key = os.environ.get("KFLOW_API_KEY", "").strip() or None
+    if args.show_context and args.json:
+        return show(report(args.question, root, passages, key))
     if args.show_context:
         context = "\n\n".join(f"==> {p.source} <==\n{p.text}" for p in passages)
         return show(redact(printable(context), key))
@@ -142,12 +182,15 @@ def ask_command(
         )
     except ChatError as exc:
         parser.exit(2, f"kflow: {redact(printable(str(exc)), key)}\n")
-    count, unknown = citations(answer.text, passages)
+    cited, unknown = citations(answer.text, passages)
+    if args.json:
+        # The warnings below are in the JSON: truncated, cited and unknown_citations.
+        return show(report(args.question, root, passages, key, answer, cited, unknown))
     lines = [answer.text.strip(), "", f"Sources (relative to {root}):"]
     status = show(redact(printable("\n".join([*lines, *(f"  {p.source}" for p in passages)])), key))
     if answer.truncated:
         warn("the answer is incomplete: the endpoint stopped at its length limit")
-    if not count:
+    if not cited and not unknown:
         warn("the answer cites no sources; check it against the passages listed")
     for citation in unknown:
         warn(f"the answer cites {citation}, which is not in the passages it was given", key)
@@ -205,6 +248,11 @@ def main(argv: list[str] | None = None, transport: Transport = http_post) -> int
         "--show-context",
         action="store_true",
         help="print the passages that would be sent, and send nothing",
+    )
+    asker.add_argument(
+        "--json",
+        action="store_true",
+        help="print the question, the answer and the passages sent as JSON",
     )
     asker.add_argument(
         "--base-url",

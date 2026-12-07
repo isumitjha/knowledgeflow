@@ -4,6 +4,10 @@ Notable changes to this project. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+### Added
+
+- `kflow ask --json`: the question, the answer, whether the endpoint cut it off, the indexed directory, every passage sent (path, lines, text, and whether the answer cites it) and the answer's citations of anything else, as one JSON object. With `--show-context` it shows the passages and asks no model. Exit codes do not change.
+
 ### Changed
 
 - `kflow index` reads only the files that are new or whose size or modification time changed since the last run, and removes the passages of files that are gone or are now skipped; its summary says how many files were read and removed. An index made by 0.1.0 is rebuilt by the next `kflow index`, and `kflow ask` asks for that until then.
