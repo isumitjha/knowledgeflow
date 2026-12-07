@@ -152,28 +152,32 @@ def ask(
         raise ChatError(redact(str(exc), key)) from None
 
 
-def citations(answer: str, passages: Sequence[Passage]) -> tuple[int, list[str]]:
-    """How many citations the answer has, and the ones that are not in the given passages.
+def citations(answer: str, passages: Sequence[Passage]) -> tuple[set[str], list[str]]:
+    """The sources of the passages the answer cites, and its citations of anything else.
 
     A citation is path:first-last in square brackets; several can share the brackets,
-    separated by commas or semicolons. A citation of some of a passage's lines is in it.
+    separated by commas or semicolons. A citation of some of a passage's lines cites it.
     """
-    count, unknown = 0, []
+    cited: set[str] = set()
+    unknown = []
     # Exact citations first, since a path can itself contain brackets.
-    for source in dict.fromkeys(f"[{p.source}]" for p in passages):
-        count += answer.count(source)
-        answer = answer.replace(source, " ")
+    for passage in passages:
+        if f"[{passage.source}]" in answer:
+            cited.add(passage.source)
+            answer = answer.replace(f"[{passage.source}]", " ")
     for group in BRACKETS.findall(answer):
         for part in re.split(r"[;,]\s*", group):
             if match := CITATION.fullmatch(part.strip()):
-                count += 1
                 path, first, last = match[1], int(match[2]), int(match[3])
-                if not any(
-                    p.path == path and p.first_line <= first <= last <= p.last_line
+                inside = {
+                    p.source
                     for p in passages
-                ):
+                    if p.path == path and p.first_line <= first <= last <= p.last_line
+                }
+                cited |= inside
+                if not inside:
                     unknown.append(match[0])
-    return count, list(dict.fromkeys(unknown))
+    return cited, list(dict.fromkeys(unknown))
 
 
 class NoRedirects(urllib.request.HTTPRedirectHandler):

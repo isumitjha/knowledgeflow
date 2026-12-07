@@ -1,3 +1,4 @@
+import json
 import os
 import sqlite3
 import subprocess
@@ -103,6 +104,62 @@ def test_show_context_prints_the_passages_and_sends_nothing(indexed, capsys):
 @pytest.mark.parametrize("flags", [[], ["--show-context"]])
 def test_no_matching_passage_means_no_request(indexed, capsys, question, message, flags):
     assert run(capsys, "ask", question, "--model", "m", *flags) == (1, "", f"kflow: {message}\n")
+
+
+def test_json_holds_the_answer_and_every_source(indexed, capsys, endpoint):
+    endpoint.answer("Set it [guide/setup.md:6-7], see [faq.txt:9-9].", finish_reason="length")
+    code, out, err = run(capsys, "ask", QUESTION, "--model", "m", "--json", transport=endpoint)
+    assert (code, err) == (0, "")
+    assert json.loads(out) == {
+        "question": QUESTION,
+        "answer": "Set it [guide/setup.md:6-7], see [faq.txt:9-9].",
+        "truncated": True,
+        "root": str(indexed),
+        "sources": [
+            {
+                "path": "guide/setup.md",
+                "first_line": 5,
+                "last_line": 7,
+                "cited": True,
+                "text": "## Cache\n\nSet CACHE_SIZE to configure the cache.",
+            },
+            {
+                "path": "faq.txt",
+                "first_line": 1,
+                "last_line": 3,
+                "cited": False,
+                "text": "Questions\n\nThe cache is cleared on every deploy.",
+            },
+        ],
+        "unknown_citations": ["faq.txt:9-9"],
+    }
+
+
+def test_json_with_show_context_sends_nothing(indexed, capsys):
+    code, out, err = run(capsys, "ask", QUESTION, "--show-context", "--json")
+    assert (code, err) == (0, "")
+    shown = json.loads(out)
+    assert (shown["answer"], shown["truncated"], shown["unknown_citations"]) == (None, False, [])
+    assert [(s["path"], s["first_line"], s["cited"]) for s in shown["sources"]] == [
+        ("guide/setup.md", 5, False),
+        ("faq.txt", 1, False),
+    ]
+    assert run(capsys, "ask", "kubernetes", "--json")[:2] == (1, "")
+
+
+def test_json_shows_neither_the_key_nor_escape_sequences(docs, capsys, endpoint, monkeypatch):
+    monkeypatch.setenv("KFLOW_API_KEY", KEY)
+    (docs / "faq.txt").write_text(f"The café cache key is {KEY}.\x1b]52;c;ZXZpbA==\x07\n")
+    assert run(capsys, "index", "docs")[0] == 0
+    endpoint.answer(f"It is {KEY[:5]}\x07{KEY[5:]} \u202e[x\x9b2J.md:1-2]")
+    args = ["ask", "cache", "--model", "m", "--json", "--base-url", "https://api.example.com/v1"]
+    code, out, _ = run(capsys, *args, transport=endpoint)
+    shown = json.loads(out)
+    assert code == 0 and shown["answer"] == "It is [redacted] [x2J.md:1-2]"
+    texts = {source["path"]: source["text"] for source in shown["sources"]}
+    assert texts["faq.txt"] == "The café cache key is [redacted].]52;c;ZXZpbA=="
+    assert shown["unknown_citations"] == ["x2J.md:1-2"]
+    assert out.isascii() and KEY not in out and "\\u001b" not in out
 
 
 def test_settings_come_from_the_environment(indexed, capsys, endpoint, monkeypatch, tmp_path):

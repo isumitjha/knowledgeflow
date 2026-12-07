@@ -199,21 +199,25 @@ def test_an_answer_cut_off_at_the_length_limit_is_marked():
 
 
 def test_citations_are_checked_against_the_passages():
-    assert citations("Run it [guide/setup.md:3-9].", PASSAGES) == (1, [])
-    assert citations("Both [guide/setup.md:4-5; faq.txt:1-4] [faq.txt:2-2]", PASSAGES) == (3, [])
+    both = {"guide/setup.md:3-9", "faq.txt:1-4"}
+    assert citations("Run it [guide/setup.md:3-9].", PASSAGES) == ({"guide/setup.md:3-9"}, [])
+    assert citations("Both [guide/setup.md:4-5; faq.txt:1-4] [faq.txt:2-2]", PASSAGES) == (both, [])
     answer = "[guide/setup.md:2-9] [other.md:1-2] [faq.txt:1-5, faq.txt:1-5] [faq.txt:4-1]"
     assert citations(answer, PASSAGES) == (
-        5,
+        set(),
         ["guide/setup.md:2-9", "other.md:1-2", "faq.txt:1-5", "faq.txt:4-1"],
     )
     assert citations("See [the guide](https://example.com) and localhost:3000-3005.", PASSAGES) == (
-        0,
+        set(),
         [],
     )
-    assert citations(f"[a.md:{'9' * 5000}-1]", PASSAGES) == (0, [])
+    assert citations(f"[a.md:{'9' * 5000}-1]", PASSAGES) == (set(), [])
     bracketed = [Passage("[2024] report.md", 1, 5, "..."), *PASSAGES]
     answer = "[[2024] report.md:1-5] and [[2024] report.md:1-5], [faq.txt:1-4; other.md:1-2]"
-    assert citations(answer, bracketed) == (4, ["other.md:1-2"])
+    assert citations(answer, bracketed) == (
+        {"[2024] report.md:1-5", "faq.txt:1-4"},
+        ["other.md:1-2"],
+    )
 
 
 class Opener:

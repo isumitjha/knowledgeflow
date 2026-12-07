@@ -68,6 +68,44 @@ The index is a SQLite file: `.kflow.db` in the current directory unless `--index
 
 The answer is printed as the model wrote it, followed by the sources. Models do not always cite correctly, so kflow checks: it warns on stderr when the answer cites no source, or cites a path or line range that is not among the passages it was sent. A citation of some of a passage's lines counts as a citation of that passage. It also warns when the endpoint cut the answer off at its length limit.
 
+### JSON
+
+For scripts, `--json` prints the question, the answer and the passages that were sent as one JSON object, with no warnings on stderr; their content is in the object instead:
+
+```console
+$ kflow ask "How do I rotate the staging certificates?" --json --top 2
+{
+  "question": "How do I rotate the staging certificates?",
+  "answer": "Run `make certs ENV=staging`, then restart the proxy [ops/certificates.md:41-58].",
+  "truncated": false,
+  "root": "/home/me/notes",
+  "sources": [
+    {
+      "path": "ops/certificates.md",
+      "first_line": 41,
+      "last_line": 58,
+      "cited": true,
+      "text": "## Rotating certificates\n\nRun `make certs ENV=staging`. ..."
+    },
+    {
+      "path": "ops/proxy.md",
+      "first_line": 12,
+      "last_line": 30,
+      "cited": false,
+      "text": "..."
+    }
+  ],
+  "unknown_citations": []
+}
+```
+
+- `truncated`: the endpoint stopped the answer at its length limit.
+- `root`: the indexed directory; `path` is relative to it.
+- `sources`: every passage sent, best match first. `cited` says whether the answer cites it (or some of its lines).
+- `unknown_citations`: citations in the answer that are not among the passages sent.
+
+With `--show-context --json`, `answer` is `null` and no model is asked. Text in the JSON is the text the terminal output shows: control and format characters removed and the API key redacted. Non-ASCII characters are written as `\u` escapes. Exit codes do not change; when the exit code is not 0, nothing is printed on stdout.
+
 ## Configuration
 
 | Setting | Flag | Environment variable | Default |
@@ -133,7 +171,6 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
 
 ## Roadmap
 
-- JSON output with the answer and its sources, for scripts
 - Print the answer while it is being generated
 
 ## License
