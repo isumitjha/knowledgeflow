@@ -8,7 +8,7 @@ import secrets
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from importlib.metadata import version
 
@@ -31,8 +31,8 @@ After each statement, cite the passage it comes from in square brackets, exactly
 is written after SOURCE, for example [notes/example.md:1-4]. If the passages do not answer the \
 question, say that the documents do not answer it. Do not use any other knowledge."""
 
-# (url, headers, body, timeout in seconds) -> response body; raises ChatError.
-Transport = Callable[[str, dict[str, str], bytes, float], bytes]
+# (url, headers, body, timeout in seconds) -> the response's lines; raises ChatError.
+Transport = Callable[[str, dict[str, str], bytes, float], Iterable[bytes]]
 
 
 class ChatError(Exception):
@@ -119,6 +119,45 @@ def parse(data: bytes) -> Answer:
     return Answer(content, choice.get("finish_reason") == "length")
 
 
+def collect(lines: Iterable[bytes], on_text: Callable[[str], None]) -> Answer:
+    """The answer in a streamed reply (server-sent events), passing on each piece as it comes.
+
+    A reply that is not streamed, from an endpoint that does not stream, is read as a whole.
+    """
+    pieces, whole, finish, streamed = [], [], None, False
+    for line in lines:
+        if not line.startswith(b"data:"):
+            whole.append(line)
+            continue
+        streamed = True
+        data = line.removeprefix(b"data:").strip()
+        if data == b"[DONE]":
+            break
+        try:
+            event = json.loads(data)
+        except (ValueError, RecursionError):
+            raise ChatError("the endpoint's stream is not JSON") from None
+        choices = event.get("choices") if isinstance(event, dict) else None
+        choice = choices[0] if isinstance(choices, list) and choices else None
+        if not isinstance(choice, dict):
+            if problem := detail(event):
+                raise ChatError(f"the endpoint stopped with an error: {problem}")
+            continue  # such as a last event with only the token counts
+        delta = choice.get("delta")
+        content = delta.get("content") if isinstance(delta, dict) else None
+        if isinstance(content, str) and content:
+            pieces.append(content)
+            on_text(content)
+        finish = choice.get("finish_reason") or finish
+    if not streamed:
+        answer = parse(b"".join(whole))
+        on_text(answer.text)
+        return answer
+    if not "".join(pieces).strip():
+        raise ChatError("the endpoint returned no answer")
+    return Answer("".join(pieces), finish == "length")
+
+
 def redact(text: str, key: str | None) -> str:
     """`text` with the key replaced, also where whitespace splits it up."""
     return re.sub(r"\s*".join(map(re.escape, key)), "[redacted]", text) if key else text
@@ -133,8 +172,12 @@ def ask(
     key: str | None,
     timeout: float,
     transport: Transport,
+    on_text: Callable[[str], None] | None = None,
 ) -> Answer:
-    """Ask the model; `key`, when given, is sent as a bearer token and never shown in errors."""
+    """Ask the model; `key`, when given, is sent as a bearer token and never shown in errors.
+
+    With `on_text`, the answer is streamed, and each piece is passed to it as it arrives.
+    """
     if key and not KEY.fullmatch(key):
         # Checked here because http.client would repeat the value in its own error.
         raise ChatError("KFLOW_API_KEY must be printable ASCII without spaces")
@@ -145,9 +188,12 @@ def ask(
     }
     if key:
         headers["Authorization"] = f"Bearer {key}"
-    body = json.dumps({"model": model, "messages": messages(question, passages)}).encode()
+    request: dict[str, object] = {"model": model, "messages": messages(question, passages)}
+    if on_text:
+        request["stream"] = True
     try:
-        return parse(transport(url, headers, body, timeout))
+        lines = transport(url, headers, json.dumps(request).encode(), timeout)
+        return collect(lines, on_text) if on_text else parse(b"".join(lines))
     except ChatError as exc:
         raise ChatError(redact(str(exc), key)) from None
 
@@ -198,10 +244,11 @@ def origin(url: str) -> str:
     return f"{parts.scheme}://{f'[{host}]' if ':' in host else host}" + (f":{port}" if port else "")
 
 
-def http_post(url: str, headers: dict[str, str], body: bytes, timeout: float) -> bytes:
-    """POST `body` to `url`. A proxy set in the environment is used, except for this machine.
+def http_post(url: str, headers: dict[str, str], body: bytes, timeout: float) -> Iterator[bytes]:
+    """POST `body` to `url` and yield the response a line at a time, as it arrives.
 
-    Errors name only the scheme, host and port: the rest of a URL can hold a secret.
+    A proxy set in the environment is used, except for this machine. Errors name only the
+    scheme, host and port: the rest of a URL can hold a secret.
     """
     where = origin(url)
     request = urllib.request.Request(url, body, headers, method="POST")
@@ -210,7 +257,14 @@ def http_post(url: str, headers: dict[str, str], body: bytes, timeout: float) ->
         handlers.append(urllib.request.ProxyHandler({}))
     try:
         with urllib.request.build_opener(*handlers).open(request, timeout=timeout) as response:
-            data = response.read(MAX_RESPONSE + 1)
+            size = 0
+            while line := response.readline(MAX_RESPONSE + 1 - size):
+                size += len(line)
+                if size > MAX_RESPONSE:
+                    raise ChatError(
+                        f"the response from {where} is larger than {MAX_RESPONSE:,} bytes"
+                    )
+                yield line
     except urllib.error.HTTPError as exc:
         with exc:
             try:
@@ -230,6 +284,3 @@ def http_post(url: str, headers: dict[str, str], body: bytes, timeout: float) ->
     except (ValueError, http.client.HTTPException) as exc:
         # Their messages can quote the URL, so only the kind of failure is shown.
         raise ChatError(f"the request to {where} failed: {type(exc).__name__}") from None
-    if len(data) > MAX_RESPONSE:
-        raise ChatError(f"the response from {where} is larger than {MAX_RESPONSE:,} bytes")
-    return data

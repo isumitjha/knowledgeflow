@@ -68,6 +68,8 @@ The index is a SQLite file: `.kflow.db` in the current directory unless `--index
 
 The answer is printed as the model wrote it, followed by the sources. Models do not always cite correctly, so kflow checks: it warns on stderr when the answer cites no source, or cites a path or line range that is not among the passages it was sent. A citation of some of a passage's lines counts as a citation of that passage. It also warns when the endpoint cut the answer off at its length limit.
 
+Local models can take a while to write a long answer. With `--stream`, kflow prints the answer while the model writes it; the sources and any warnings follow once it is done. The output is the same as without `--stream`: text that could be the start of the API key waits until the next words show whether it is, and so does trailing whitespace. An endpoint that does not stream still works; its answer is printed when it arrives. `--stream` cannot be combined with `--json`.
+
 ### JSON
 
 For scripts, `--json` prints the question, the answer and the passages that were sent as one JSON object, with no warnings on stderr; their content is in the object instead:
@@ -134,7 +136,7 @@ The API key is read only from `KFLOW_API_KEY`. There is no flag for it, since co
 `kflow index` reads files and writes the index; it opens no network connection. `kflow ask` makes at most one request, and only when some passage matches and `--show-context` is not given: an HTTP POST to `BASE_URL/chat/completions` with
 
 - the headers `Content-Type: application/json`, `User-Agent: knowledgeflow/VERSION`, `Authorization: Bearer KEY` only when `KFLOW_API_KEY` is set, and `Host`, `Content-Length`, `Accept-Encoding: identity` and `Connection: close`, which Python's HTTP client adds;
-- a JSON body with two fields: `model`, and `messages`, which holds a system message with kflow's fixed instructions (see [`chat.py`](src/knowledgeflow/chat.py)) and a user message with the passages, each with its path relative to `DIR` and its line range, followed by your question.
+- a JSON body with the fields `model`, `stream` (`true`, only with `--stream`) and `messages`, which holds a system message with kflow's fixed instructions (see [`chat.py`](src/knowledgeflow/chat.py)) and a user message with the passages, each with its path relative to `DIR` and its line range, followed by your question.
 
 Nothing else is sent: not the location of `DIR`, not other files or passages, and nothing about your machine. There is no telemetry and no update check. `--show-context` prints the passages a question would send, with control characters removed and the API key redacted.
 
@@ -168,10 +170,6 @@ uv run pytest
 Tests use no network and no model: the HTTP transport is passed in, and a stand-in records every request and replies with a canned answer. The HTTP code itself is tested inside urllib, with a handler that answers in place of a server.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
-
-## Roadmap
-
-- Print the answer while it is being generated
 
 ## License
 
