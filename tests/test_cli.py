@@ -59,7 +59,9 @@ def indexed(docs, capsys):
 
 
 def test_index_then_ask_prints_the_answer_and_its_sources(docs, capsys, endpoint):
-    output = "Indexed 2 files (3 passages) into .kflow.db\n"
+    output = "Indexed 2 files (3 passages) into .kflow.db: 2 new or changed, 0 removed\n"
+    assert run(capsys, "index", "docs") == (0, output, "")
+    output = "Indexed 2 files (3 passages) into .kflow.db: 0 new or changed, 0 removed\n"
     assert run(capsys, "index", "docs") == (0, output, "")
     endpoint.answer("  Set CACHE_SIZE [guide/setup.md:5-7]; it is cleared on deploy [faq.txt:3-3].")
     code, out, err = run(capsys, "ask", QUESTION, "--model", "example", transport=endpoint)
@@ -166,7 +168,10 @@ def test_file_names_cannot_send_escape_sequences(docs, capsys, endpoint):
     (docs / "notes\u202etxt.md").write_text("cache\n")
     code, out, err = run(capsys, "index", "docs")
     reason = "the name has control or format characters, or is not UTF-8"
-    assert (code, out) == (0, "Indexed 2 files (3 passages) into .kflow.db\n")
+    assert (code, out) == (
+        0,
+        "Indexed 2 files (3 passages) into .kflow.db: 2 new or changed, 0 removed\n",
+    )
     assert err == f"kflow: skipped [2Jclear.md: {reason}\nkflow: skipped notestxt.md: {reason}\n"
     # An index written by something else could still hold such a name: it is never shown raw.
     db = sqlite3.connect(".kflow.db")
@@ -250,7 +255,10 @@ def test_index_lists_what_it_skips(docs, capsys, tmp_path):
     (docs / "data.txt").write_bytes(b"\x00\x01")
     (docs / "big.md").write_text("x" * 200)
     code, out, err = run(capsys, "index", "docs", "--max-size", "100")
-    assert (code, out) == (0, "Indexed 2 files (3 passages) into .kflow.db\n")
+    assert (code, out) == (
+        0,
+        "Indexed 2 files (3 passages) into .kflow.db: 2 new or changed, 0 removed\n",
+    )
     assert err == (
         "kflow: skipped big.md: larger than 100 bytes\n"
         "kflow: skipped data.txt: binary\n"

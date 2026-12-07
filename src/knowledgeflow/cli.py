@@ -97,7 +97,8 @@ def index_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> 
         return 1
     return show(
         f"Indexed {summary.files:,} files ({summary.passages:,} passages) "
-        f"into {printable(str(args.index))}"
+        f"into {printable(str(args.index))}: {summary.read:,} new or changed, "
+        f"{summary.removed:,} removed"
     )
 
 
@@ -168,9 +169,10 @@ def main(argv: list[str] | None = None, transport: Transport = http_post) -> int
     indexer = commands.add_parser(
         "index",
         help="index the Markdown and text files under a directory",
-        description="Index the .md, .markdown and .txt files under DIR, replacing what the index "
-        "held. Hidden files, symlinks, binary files, files that are not UTF-8 and files larger "
-        "than --max-size are skipped and listed.",
+        description="Index the .md, .markdown and .txt files under DIR. Only files that are new "
+        "or whose size or modification time changed are read again. Hidden files, symlinks, "
+        "binary files, files that are not UTF-8 and files larger than --max-size are skipped "
+        "and listed.",
         epilog="Exit status: 0 when files were indexed, 1 when there was nothing to index, "
         "2 on errors.",
     )

@@ -4,6 +4,10 @@ Notable changes to this project. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+### Changed
+
+- `kflow index` reads only the files that are new or whose size or modification time changed since the last run, and removes the passages of files that are gone or are now skipped; its summary says how many files were read and removed. An index made by 0.1.0 is rebuilt by the next `kflow index`, and `kflow ask` asks for that until then.
+
 ## [0.1.0]
 
 ### Added
