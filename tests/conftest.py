@@ -22,7 +22,7 @@ class Endpoint:
     """Stands in for the HTTP transport: records each request, then replies or raises."""
 
     def __init__(self):
-        self.reply = completion("An answer.")
+        self.lines = [json.dumps(completion("An answer.")).encode()]
         self.error = None
         self.requests = []
 
@@ -30,10 +30,17 @@ class Endpoint:
         self.requests.append(Request(url, headers, json.loads(body), timeout))
         if self.error:
             raise self.error
-        return json.dumps(self.reply).encode()
+        return iter(self.lines)
 
     def answer(self, content, finish_reason="stop"):
-        self.reply = completion(content, finish_reason)
+        self.lines = [json.dumps(completion(content, finish_reason)).encode()]
+
+    def stream(self, pieces, finish_reason="stop"):
+        """Reply with server-sent events, one for each piece of the answer."""
+        chunks: list[dict] = [{"delta": {"content": piece}} for piece in pieces]
+        chunks.append({"delta": {}, "finish_reason": finish_reason})
+        events = [f"data: {json.dumps({'choices': [chunk]})}\n".encode() for chunk in chunks]
+        self.lines = [line for event in events for line in (event, b"\n")] + [b"data: [DONE]\n"]
 
 
 @pytest.fixture

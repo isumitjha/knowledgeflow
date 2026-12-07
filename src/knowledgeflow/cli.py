@@ -36,18 +36,69 @@ def printable(text: str) -> str:
     return "".join(c for c in text if c in "\t\n" or unicodedata.category(c) not in ("Cc", "Cf"))
 
 
-def show(text: str) -> int:
+def show(text: str, end: str = "\n") -> int:
     """Print `text`; 141, the shell's status for a broken pipe, if nothing reads it any more."""
     if isinstance(sys.stdout, io.TextIOWrapper):
         # Escape what the terminal's encoding cannot show instead of failing.
         sys.stdout.reconfigure(errors="backslashreplace")
     try:
-        print(text, flush=True)
+        print(text, end=end, flush=True)
     except BrokenPipeError:
         # Python flushes stdout again at exit; send that to devnull so it does not fail too.
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         return 141
     return 0
+
+
+def held(text: str, key: str | None) -> int:
+    """How many characters at the end of `text` could be the start of the key.
+
+    redact() also finds the key where whitespace splits it up, so whitespace is skipped.
+    """
+    start = len(text)
+    if key:
+        letters = 0
+        for i in range(len(text.rstrip()) - 1, -1, -1):
+            if text[i].isspace():
+                continue
+            letters += 1
+            if letters >= len(key):
+                break
+            if key.startswith("".join(text[i:].split())):
+                start = i
+    return len(text) - start
+
+
+class Stream:
+    """Prints an answer as it arrives, cleaned and redacted like all output.
+
+    Text that could be the start of the key waits until more text shows whether it is, and so
+    does trailing whitespace, so the result is the same as printing the whole answer at once.
+    """
+
+    def __init__(self, key: str | None) -> None:
+        self.key = key
+        self.pending = ""
+        self.started = False
+        self.status = 0
+
+    def write(self, text: str) -> None:
+        text = printable(text)
+        if not self.started:
+            text = text.lstrip()
+            self.started = bool(text)
+        self.pending = redact(self.pending + text, self.key)
+        ready = min(len(self.pending.rstrip()), len(self.pending) - held(self.pending, self.key))
+        self.emit(self.pending[:ready])
+        self.pending = self.pending[ready:]
+
+    def close(self) -> None:
+        self.emit(self.pending.rstrip())
+        self.pending = ""
+
+    def emit(self, text: str) -> None:
+        if text and not self.status:
+            self.status = show(text, end="")
 
 
 def warn(message: str, key: str | None = None) -> None:
@@ -170,6 +221,7 @@ def ask_command(
         return show(redact(printable(context), key))
     if not args.model:
         parser.exit(2, "kflow: set --model or KFLOW_MODEL to the model to ask\n")
+    stream = Stream(key) if args.stream else None
     try:
         answer = ask(
             args.question,
@@ -179,15 +231,24 @@ def ask_command(
             key=key,
             timeout=args.timeout,
             transport=transport,
+            on_text=stream.write if stream else None,
         )
     except ChatError as exc:
+        if stream and stream.started:
+            stream.close()
+            stream.emit("\n")
         parser.exit(2, f"kflow: {redact(printable(str(exc)), key)}\n")
     cited, unknown = citations(answer.text, passages)
     if args.json:
         # The warnings below are in the JSON: truncated, cited and unknown_citations.
         return show(report(args.question, root, passages, key, answer, cited, unknown))
-    lines = [answer.text.strip(), "", f"Sources (relative to {root}):"]
-    status = show(redact(printable("\n".join([*lines, *(f"  {p.source}" for p in passages)])), key))
+    sources = ["", f"Sources (relative to {root}):", *(f"  {p.source}" for p in passages)]
+    if stream:
+        stream.close()
+        status = stream.status or show(redact(printable("\n".join(["", *sources])), key))
+    else:
+        lines = [printable(answer.text).strip(), *sources]
+        status = show(redact(printable("\n".join(lines)), key))
     if answer.truncated:
         warn("the answer is incomplete: the endpoint stopped at its length limit")
     if not cited and not unknown:
@@ -249,10 +310,16 @@ def main(argv: list[str] | None = None, transport: Transport = http_post) -> int
         action="store_true",
         help="print the passages that would be sent, and send nothing",
     )
-    asker.add_argument(
+    output = asker.add_mutually_exclusive_group()
+    output.add_argument(
         "--json",
         action="store_true",
         help="print the question, the answer and the passages sent as JSON",
+    )
+    output.add_argument(
+        "--stream",
+        action="store_true",
+        help="print the answer while the model is writing it",
     )
     asker.add_argument(
         "--base-url",

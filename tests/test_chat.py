@@ -33,7 +33,7 @@ PASSAGES = [
 ]
 
 
-def send(transport, key=None, base_url="https://api.example.com/v1", passages=PASSAGES):
+def send(transport, key=None, base_url="https://api.example.com/v1", passages=PASSAGES, **more):
     return ask(
         "How do I set it up?",
         passages,
@@ -42,6 +42,7 @@ def send(transport, key=None, base_url="https://api.example.com/v1", passages=PA
         key=key,
         timeout=30,
         transport=transport,
+        **more,
     )
 
 
@@ -198,6 +199,49 @@ def test_an_answer_cut_off_at_the_length_limit_is_marked():
     assert parse(json.dumps(reply).encode()).truncated
 
 
+def streamed(endpoint):
+    pieces = []
+    answer = send(endpoint, key=KEY, on_text=pieces.append)
+    return answer, pieces
+
+
+def test_a_streamed_answer_is_passed_on_piece_by_piece(endpoint):
+    endpoint.stream(["Run ", "make setup ", "[guide/setup.md:3-9]."])
+    endpoint.lines[2:2] = [b": keep-alive\n", b'data: {"choices": [], "usage": {}}\n']
+    answer, pieces = streamed(endpoint)
+    assert pieces == ["Run ", "make setup ", "[guide/setup.md:3-9]."]
+    assert (answer.text, answer.truncated) == ("Run make setup [guide/setup.md:3-9].", False)
+    assert endpoint.requests[0].body["stream"] is True
+    endpoint.stream(["Partial"], finish_reason="length")
+    endpoint.lines[-1:-1] = [b'data: {"choices": [{"delta": {}, "finish_reason": null}]}\n']
+    assert streamed(endpoint)[0].truncated
+
+
+def test_an_endpoint_that_does_not_stream_is_read_as_a_whole(endpoint):
+    endpoint.answer("All at once.")
+    answer, pieces = streamed(endpoint)
+    assert (answer.text, pieces) == ("All at once.", ["All at once."])
+
+
+@pytest.mark.parametrize(
+    ("lines", "problem"),
+    [
+        ([b"data: {not json\n"], "the endpoint's stream is not JSON"),
+        (
+            [b'data: {"error": {"message": "model is loading"}}\n'],
+            "the endpoint stopped with an error: model is loading",
+        ),
+        ([b'data: {"choices": [{"delta": {"content": " "}}]}\n', b"data: [DONE]\n"], "no answer"),
+        ([b'data: {"choices": [], "usage": {}}\n', b"data: [DONE]\n"], "no answer"),
+        ([b"<html>\n"], "the endpoint's response is not JSON"),
+    ],
+)
+def test_streams_without_an_answer_are_errors(endpoint, lines, problem):
+    endpoint.lines = lines
+    with pytest.raises(ChatError, match=problem):
+        streamed(endpoint)
+
+
 def test_citations_are_checked_against_the_passages():
     both = {"guide/setup.md:3-9", "faq.txt:1-4"}
     assert citations("Run it [guide/setup.md:3-9].", PASSAGES) == ({"guide/setup.md:3-9"}, [])
@@ -241,7 +285,7 @@ def http_error(code, reason, body=b""):
 def test_http_post_sends_a_post_and_returns_the_reply(monkeypatch):
     opener, handlers = Opener(b'{"ok": true}'), []
     monkeypatch.setattr(urllib.request, "build_opener", lambda *h: handlers.extend(h) or opener)
-    assert http_post(URL, {"Authorization": "Bearer x"}, b"{}", 30) == b'{"ok": true}'
+    assert list(http_post(URL, {"Authorization": "Bearer x"}, b"{}", 30)) == [b'{"ok": true}']
     ((request, timeout),) = opener.requests
     assert (request.get_method(), request.full_url, request.data, timeout) == (
         "POST",
@@ -284,7 +328,7 @@ def test_http_post_sends_a_post_and_returns_the_reply(monkeypatch):
 def test_http_post_turns_failures_into_messages(monkeypatch, error, message):
     monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: Opener(error))
     with pytest.raises(ChatError) as raised:
-        http_post(URL, {}, b"{}", 30)
+        list(http_post(URL, {}, b"{}", 30))
     assert str(raised.value) == message
 
 
@@ -303,17 +347,24 @@ def test_errors_show_only_the_scheme_host_and_port_of_the_url(monkeypatch, error
     monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: Opener(error))
     url = "https://user:pass@api.example.com:8443/v1/secret-path/chat/completions?token=abc"
     with pytest.raises(ChatError) as raised:
-        http_post(url, {}, b"{}", 30)
+        list(http_post(url, {}, b"{}", 30))
     message = str(raised.value)
     assert "https://api.example.com:8443" in message
     assert not any(part in message for part in ("user", "pass", "secret-path", "token", "abc"))
 
 
-def test_http_post_refuses_a_reply_over_the_size_limit(monkeypatch):
-    opener = Opener(b"x" * (MAX_RESPONSE + 1))
+def test_http_post_yields_each_line_as_it_arrives(monkeypatch):
+    opener = Opener(b"data: 1\n\ndata: 2\n")
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: opener)
+    assert list(http_post(URL, {}, b"{}", 30)) == [b"data: 1\n", b"\n", b"data: 2\n"]
+
+
+@pytest.mark.parametrize("lines", [1, 1000])
+def test_http_post_refuses_a_reply_over_the_size_limit(monkeypatch, lines):
+    opener = Opener((b"x" * (MAX_RESPONSE // lines) + b"\n") * lines)
     monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: opener)
     with pytest.raises(ChatError, match="is larger than 4,194,304 bytes"):
-        http_post(URL, {}, b"{}", 30)
+        list(http_post(URL, {}, b"{}", 30))
 
 
 class Response(urllib.response.addinfourl):

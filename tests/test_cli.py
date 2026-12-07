@@ -162,6 +162,67 @@ def test_json_shows_neither_the_key_nor_escape_sequences(docs, capsys, endpoint,
     assert out.isascii() and KEY not in out and "\\u001b" not in out
 
 
+@pytest.mark.parametrize(
+    "pieces",
+    [
+        ["\n Set CACHE_SIZE ", "[guide/setup.md:5-7]", ".\n\n"],
+        list("\n Set CACHE_SIZE [guide/setup.md:5-7].\n\n"),
+        ["", "\n", " Set CACHE_SIZE [guide/setup.md:5-7].", "\n\n"],
+    ],
+)
+def test_a_streamed_answer_is_printed_as_it_arrives(indexed, capsys, endpoint, pieces):
+    args = ["ask", QUESTION, "--model", "m"]
+    endpoint.answer("".join(pieces))
+    expected = run(capsys, *args, transport=endpoint)
+    endpoint.stream(pieces)
+    seen = []
+
+    def watching(*request):
+        for line in endpoint(*request):
+            seen.append(capsys.readouterr().out)
+            yield line
+
+    code, out, err = run(capsys, *args, "--stream", transport=watching)
+    assert (code, "".join(seen) + out, err) == expected
+    assert endpoint.requests[-1].body["stream"] is True
+    # The first piece was printed before the rest of the reply had arrived.
+    assert "Set CACHE_SIZE" in "".join(seen)
+
+
+@pytest.mark.parametrize("gap", ["\t", " " * 40])
+def test_a_streamed_key_is_held_back_until_it_can_be_redacted(
+    indexed, capsys, endpoint, monkeypatch, gap
+):
+    monkeypatch.setenv("KFLOW_API_KEY", KEY)
+    endpoint.stream(["Key: ", KEY[:5], gap, KEY[5:9], KEY[9:], " [guide/setup.md:5-7], k", "f-no"])
+    shown = []
+
+    def transport(*request):
+        for line in endpoint(*request):
+            shown.append(capsys.readouterr().out)
+            yield line
+
+    args = ["ask", QUESTION, "--model", "m", "--stream", "--base-url", "https://api.example.com/v1"]
+    code, out, _ = run(capsys, *args, transport=transport)
+    shown.append(out)
+    printed = "".join(shown)
+    assert code == 0 and printed.startswith("Key: [redacted] [guide/setup.md:5-7], kf-no\n\n")
+    assert "kf-te" not in printed
+
+
+def test_a_failed_stream_ends_the_line_before_the_error(indexed, capsys):
+    def transport(*request):
+        yield b'data: {"choices": [{"delta": {"content": "Set CACHE"}}]}\n'
+        raise ChatError("cannot reach http://localhost:11434: timed out")
+
+    code, out, err = run(capsys, "ask", QUESTION, "--model", "m", "--stream", transport=transport)
+    assert (code, out, err) == (
+        2,
+        "Set CACHE\n",
+        "kflow: cannot reach http://localhost:11434: timed out\n",
+    )
+
+
 def test_settings_come_from_the_environment(indexed, capsys, endpoint, monkeypatch, tmp_path):
     os.replace(".kflow.db", tmp_path / "elsewhere.db")
     monkeypatch.setenv("KFLOW_INDEX", str(tmp_path / "elsewhere.db"))
@@ -340,6 +401,7 @@ def test_index_errors(docs, capsys, tmp_path):
     "args",
     [
         ["ask", "q", "--top", "0"],
+        ["ask", "q", "--json", "--stream"],
         ["ask", "q", "--top", "21"],
         ["ask", "q", "--top", "x"],
         ["ask", "q", "--timeout", "0"],

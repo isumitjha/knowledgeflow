@@ -6,6 +6,7 @@ Notable changes to this project. The format follows [Keep a Changelog](https://k
 
 ### Added
 
+- `kflow ask --stream`: prints the answer while the model writes it, then the sources and warnings; the output is the same as without it. Text that could be the start of the API key is held back until it is clear whether it is. Endpoints that do not stream still work.
 - `kflow ask --json`: the question, the answer, whether the endpoint cut it off, the indexed directory, every passage sent (path, lines, text, and whether the answer cites it) and the answer's citations of anything else, as one JSON object. With `--show-context` it shows the passages and asks no model. Exit codes do not change.
 
 ### Changed
