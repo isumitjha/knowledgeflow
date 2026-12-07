@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "isumitjha-knowledgeflow"
-version = "0.1.0"
+version = "0.2.0"
 description = "Ask questions about your own Markdown and text files from the terminal, with cited sources"
 readme = "README.md"
 requires-python = ">=3.13"

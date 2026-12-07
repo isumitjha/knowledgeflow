@@ -4,6 +4,8 @@ Notable changes to this project. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [0.2.0]
+
 ### Added
 
 - `kflow ask --stream`: prints the answer while the model writes it, then the sources and warnings; the output is the same as without it. Text that could be the start of the API key is held back until it is clear whether it is. Endpoints that do not stream still work.
